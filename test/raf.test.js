@@ -1,7 +1,9 @@
 // Çalıştırma: node --test
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { beforeEach, describe, test } from "node:test";
 import { dbAc, dosyaDb, tursoDb } from "../lib/db.js";
+import { gorunumOku, gorunumStili } from "../lib/gorunum.js";
 import { bicimBitleri, hataDuzeltme, matris } from "../lib/qr.js";
 import { dbKullan, isle, kisaAdYap } from "../lib/raf.js";
 
@@ -38,7 +40,7 @@ class Tarayici {
     url.searchParams.set("__yol", url.pathname);
     url.pathname = "/api";
     const y = await isle(new Request(url, {
-      method: form ? "POST" : "GET", body: form && new URLSearchParams(form).toString(),
+      method: form ? "POST" : "GET", body: form instanceof FormData ? form : form && new URLSearchParams(form).toString(),
       headers: { host: "raf.test", "x-forwarded-proto": "https", "x-real-ip": this.ip,
         cookie: Object.entries(this.cerez).map((c) => c.join("=")).join("; "), ...basliklar },
     }));
@@ -49,7 +51,7 @@ class Tarayici {
     }
     const konum = y.headers.get("location");
     if (izle && konum) return this.iste(konum);
-    return { durum: y.status, metin: await y.text(), konum };
+    return { durum: y.status, metin: await y.text(), konum, basliklar: y.headers };
   }
 }
 
@@ -168,7 +170,7 @@ for (const [ad, ac] of [["dosya", () => dosyaDb(":memory:")], ["turso", sahteTur
 
     test("yanlış denemeler IP başına sınırlanır", async () => {
       const kod = await rafAc(), t = new Tarayici("203.0.113.5");
-      for (let n = 0; n < 100; n++) await t.iste("/giris", { kod: "000000" });
+      for (let n = 0; n < 600; n++) await t.iste("/giris", { kod: "000000" });
       assert.equal((await t.iste("/giris", { kod })).durum, 429);
       assert.equal((await new Tarayici("203.0.113.6").iste(`/${kod}`)).durum, 200);
       for (let n = 0; n < 10; n++) await t.iste("/yonetim/oturum", { sifre: "yanlis" });
@@ -183,6 +185,62 @@ for (const [ad, ac] of [["dosya", () => dosyaDb(":memory:")], ["turso", sahteTur
       assert.doesNotMatch((await egitmen.iste(`${taban}/kaynak-islem`, { kaynak: "2", islem: "sil" })).metin, /Notlar/);
       await egitmen.iste(`${taban}/sil`, {});
       assert.equal((await new Tarayici().iste(`/${kod}`)).durum, 404);
+    });
+
+    const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+    const formYap = (alanlar) => {
+      const f = new FormData();
+      for (const [k, v] of Object.entries(alanlar)) f.append(k, v instanceof Buffer ? new Blob([v]) : v);
+      return f;
+    };
+    const gorselSayisi = async () => (await db([["SELECT COUNT(*) n FROM gorsel"]]))[0][0].n;
+
+    test("görünüm: raf kendi arka planını ve köşelerini gösterir, görsel sunulur", async () => {
+      const kod = await rafAc(), g = `${taban}/gorunum`;
+      const y = await egitmen.iste(g, formYap({ renk: "#112233", desen: "duz", arka: PNG, solust: PNG,
+        metin_sagalt: "Bilim <b>Kulübü", baglanti_sagalt: "https://ornek.test/" }));
+      assert.match(y.metin, /Görünüm kaydedildi/);
+      const s = await new Tarayici().iste(`/${kod}`);
+      assert.match(s.metin, /Bilim &lt;b&gt;Kulübü/);
+      assert.match(s.metin, /href="https:\/\/ornek\.test\/"/);
+      const stil = s.metin.match(/<style>([^<]*)<\/style>/)[1];
+      assert.match(stil, /#112233/);
+      const ozet = createHash("sha256").update(stil).digest("base64");
+      assert.ok(s.basliklar.get("content-security-policy").includes(`'sha256-${ozet}'`));
+      const resim = await new Tarayici().iste(stil.match(/\/gorsel\/[0-9a-f]+/)[0]);
+      assert.equal(resim.basliklar.get("content-type"), "image/png");
+      assert.match(resim.basliklar.get("cache-control"), /immutable/);
+      assert.match((await egitmen.iste(`${taban}/yansit`)).metin, /Bilim &lt;b&gt;/);
+      assert.doesNotMatch((await new Tarayici().iste("/")).metin, /Bilim/);
+    });
+
+    test("görünüm: site ayarı devralınır, kullanılmayan görsel silinir", async () => {
+      const kod = await rafAc();
+      await egitmen.iste("/yonetim/gorunum", formYap({ metin_solust: "Site adı", solust: PNG }));
+      for (const yol of ["/", `/${kod}`]) assert.match((await new Tarayici().iste(yol)).metin, /Site adı/);
+      await egitmen.iste(`${taban}/gorunum`, formYap({ metin_solust: "Raf adı" }));
+      await egitmen.iste("/yonetim/gorunum", { sifirla: "1" });
+      assert.equal(await gorselSayisi(), 1); // raf görseli devraldı, hâlâ kullanıyor
+      assert.match((await new Tarayici().iste(`/${kod}`)).metin, /Raf adı/);
+      await egitmen.iste(`${taban}/gorunum`, formYap({ sil_solust: "1" }));
+      assert.equal(await gorselSayisi(), 0);
+      await egitmen.iste(`${taban}/gorunum`, formYap({ arka: PNG }));
+      await egitmen.iste(`${taban}/sil`, {});
+      assert.equal(await gorselSayisi(), 0);
+    });
+
+    test("görünüm: oturumsuz, SVG, büyük dosya ve bozuk değer reddedilir", async () => {
+      await rafAc();
+      const g = `${taban}/gorunum`, svg = Buffer.from("<svg onload='x()'/>");
+      await new Tarayici().iste(g, formYap({ metin_solust: "Sızdı", arka: PNG }));
+      assert.match((await egitmen.iste(g, formYap({ arka: svg }))).metin, /Görsel açılamadı/);
+      assert.match((await egitmen.iste(g, formYap({ arka: Buffer.concat([PNG, Buffer.alloc(1_500_000)]) }))).metin, /çok büyük/);
+      assert.equal((await egitmen.iste(g, formYap({ arka: Buffer.alloc(4_100_000) }))).durum, 413);
+      assert.match((await egitmen.iste(g, formYap({ metin_solust: "a", baglanti_solust: "javascript:x" }))).metin, /https:\/\/ ile/);
+      assert.equal(await gorselSayisi(), 0);
+      const { metin } = await egitmen.iste(g, formYap({ renk: "red}</style>", desen: "constructor" }));
+      assert.match(metin, /value="#0d6351"/);
+      assert.doesNotMatch(metin, /Sızdı|red\}/);
     });
 
     test("yansıtma ekranı yayın adresini gösterir", async () => {
@@ -206,6 +264,13 @@ test("veritabanı hatası kullanıcıya ayrıntı sızdırmaz", async (t) => {
   const y = await new Tarayici().iste("/");
   assert.equal(y.durum, 500);
   assert.doesNotMatch(y.metin, /ayrıntı|gizli-belirtec/);
+});
+
+test("görünüm: yazı rengi arka plana göre okunur kalır", () => {
+  const yazi = (renk) => gorunumStili({ ...gorunumOku(), renk }).match(/--yazi:(#\w+)/)[1];
+  assert.equal(yazi("#0d6351"), "#fff");
+  assert.equal(yazi("#ffffff"), "#12342c");
+  assert.equal(yazi("#ffd22e"), "#12342c");
 });
 
 test("kısa ad Türkçe harfleri çevirir", () => {

@@ -8,6 +8,7 @@ JavaScript ile yazıldı, Vercel'de çalışır, kayıtlarını Turso'da (intern
 |---|---|
 | `api/index.js` | Vercel'in çalıştırdığı giriş noktası |
 | `lib/raf.js` | Kurallar: girişler, isim ayarı, eğitmen paneli |
+| `lib/gorunum.js` | Görünüm: arka plan, dört köşe, yüklenen görsellerin denetimi |
 | `lib/sayfalar.js` | Ekranların HTML'i |
 | `lib/db.js` | Veritabanı bağlantısı |
 | `lib/qr.js` | QR kod üretimi |
